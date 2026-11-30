@@ -90,3 +90,9 @@ alter table public.payment_events enable row level security;
 alter table public.quotes enable row level security;
 alter table public.users enable row level security;
 alter table public.admins enable row level security;
+
+-- The API server connects as service_role (which bypasses RLS), but table
+-- privileges are separate from RLS: without this grant every query fails
+-- with Postgres 42501 "permission denied for table ...". (Learned live on
+-- 2026-11-30 — the storefront returned 503 until this was run.)
+grant select, insert, update, delete on all tables in schema public to service_role;
