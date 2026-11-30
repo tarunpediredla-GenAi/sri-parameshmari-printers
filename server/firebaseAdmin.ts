@@ -22,6 +22,13 @@ const appletConfig: AppletFirebaseConfig = fs.existsSync(configPath)
   ? (JSON.parse(fs.readFileSync(configPath, 'utf8')) as AppletFirebaseConfig)
   : { projectId: process.env.FIREBASE_PROJECT_ID || 'famous-campaign-mcbh2' };
 
+// Data database for the DATA app below. The (default) database in the
+// sri-parameshmari-printers project was lost when that project was deleted
+// and restored (its record is orphaned on Google's side), so the data app
+// uses the named database set in FIREBASE_DATA_DATABASE_ID. Falls back to
+// (default) when the variable is unset.
+const dataDatabaseId = process.env.FIREBASE_DATA_DATABASE_ID?.trim() || '(default)';
+
 let adminApp: App | null = null;
 let adminFirestore: Firestore | null = null;
 let hasServiceAccount = false;
@@ -64,14 +71,15 @@ export function initFirebaseAdmin() {
       );
 
     // Data app: saves orders/catalog/quotes in the NEW project
-    // (sri-parameshmari-printers, Firestore (default), asia-south1).
+    // (sri-parameshmari-printers, Firestore database from
+    // FIREBASE_DATA_DATABASE_ID, asia-south1).
     // Its service account comes from FIREBASE_SERVICE_ACCOUNT_JSON, whose
     // project_id is the new project's ID. Simply swapping the credential in
     // Vercel would NOT split auth and data — the old code used one app for
     // both, with the old project's ID. This keeps the two apps separate.
     const dataApp = getNamedApp('data');
     if (dataApp) {
-      adminFirestore = getFirestore(dataApp);
+      adminFirestore = getFirestore(dataApp, dataDatabaseId);
       adminFirestore.settings({ ignoreUndefinedProperties: true });
       hasServiceAccount = true;
       dataProjectId = (dataApp.options as { projectId?: string }).projectId ?? null;
@@ -82,12 +90,12 @@ export function initFirebaseAdmin() {
         { credential: cert(parsed), projectId: dataProjectId },
         'data'
       );
-      adminFirestore = getFirestore(app);
+      adminFirestore = getFirestore(app, dataDatabaseId);
       adminFirestore.settings({ ignoreUndefinedProperties: true });
       hasServiceAccount = true;
     } else if (credFile && fs.existsSync(credFile)) {
       const app = initializeApp({ credential: applicationDefault() }, 'data');
-      adminFirestore = getFirestore(app);
+      adminFirestore = getFirestore(app, dataDatabaseId);
       adminFirestore.settings({ ignoreUndefinedProperties: true });
       hasServiceAccount = true;
       dataProjectId = (app.options as { projectId?: string }).projectId ?? null;
