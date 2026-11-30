@@ -36,7 +36,7 @@ import {
   deleteProduct,
   getArtworkRecord,
   getCatalogData,
-  getFirestoreIfReady,
+  getDataStoreIfReady,
   isVercelRuntime,
   getOrderById,
   getOrderByRazorpayOrderId,
@@ -260,7 +260,7 @@ export function createApiApp() {
     const { hasServiceAccount, dataProjectId, config } = initFirebaseAdmin();
     const appUrl = process.env.APP_URL || `http://localhost:${port}`;
     res.json({
-      razorpayConfigured: Boolean(rzp) && (!isVercelRuntime || Boolean(getFirestoreIfReady())),
+      razorpayConfigured: Boolean(rzp) && (!isVercelRuntime || Boolean(getDataStoreIfReady())),
       razorpayKeyId: rzp?.keyId || null,
       razorpayMode: rzp?.keyId.startsWith('rzp_live_') ? 'live' : 'test',
       webhookSecretConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim()),
@@ -390,7 +390,7 @@ export function createApiApp() {
   app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.user!;
-      if (isVercelRuntime && !getFirestoreIfReady()) {
+      if (isVercelRuntime && !getDataStoreIfReady()) {
         res.status(503).json({ error: 'Checkout is temporarily unavailable because order storage is offline.' });
         return;
       }
