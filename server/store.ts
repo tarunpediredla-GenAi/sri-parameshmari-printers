@@ -15,6 +15,18 @@ import type {
   UserProfile,
 } from '../src/types/print';
 import { initFirebaseAdmin } from './firebaseAdmin';
+import {
+  deleteDoc,
+  getAllDocs,
+  getDataStoreIfReady,
+  getDoc,
+  getDocByColumn,
+  getDocsByColumn,
+  insertDocIfAbsent,
+  setDoc,
+} from './supabase';
+
+export { getDataStoreIfReady } from './supabase';
 
 export interface ArtworkRecord {
   id: string;
@@ -116,15 +128,10 @@ function writeLocalState(state: LocalRuntimeState) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2));
 }
 
-export function getFirestoreIfReady() {
-  const { db, hasServiceAccount } = initFirebaseAdmin();
-  return hasServiceAccount && db ? db : null;
-}
-
-// Firestore rejects `undefined` as a document value (e.g. an order item's
-// brandBrief when the customer left it blank). Strip undefined fields
-// recursively before any Firestore write so one empty optional field can
-// never crash order creation again.
+// Firestore rejected `undefined` as a document value (e.g. an order item's
+// brandBrief when the customer left it blank); supabase-js serialization has
+// the same problem. Strip undefined fields recursively before any data-store
+// write so one empty optional field can never crash order creation again.
 export function stripUndefined<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((v) => stripUndefined(v)) as T;
@@ -146,30 +153,24 @@ export async function getCatalogData(): Promise<{
   products: Product[];
   settings: StoreSettings;
 }> {
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
-      const [catSnap, prodSnap, settingsSnap] = await Promise.all([
-        db.collection('categories').orderBy('sortOrder', 'asc').get(),
-        db.collection('products').get(),
-        db.collection('settings').doc('storefront').get(),
+      const [storedCategories, storedProducts, storedSettings] = await Promise.all([
+        getAllDocs<Category>('categories', { orderBy: 'sort_order', ascending: true }),
+        getAllDocs<Product>('products'),
+        getDoc<StoreSettings>('settings', 'storefront'),
       ]);
 
-      const categories = catSnap.empty
-        ? SAMPLE_CATEGORIES
-        : (catSnap.docs.map((d) => d.data()) as Category[]);
-      const rawProducts = prodSnap.empty
-        ? SAMPLE_PRODUCTS
-        : (prodSnap.docs.map((d) => d.data()) as Product[]);
+      const categories = storedCategories.length === 0 ? SAMPLE_CATEGORIES : storedCategories;
+      const rawProducts = storedProducts.length === 0 ? SAMPLE_PRODUCTS : storedProducts;
       const products = isLegacySingleSampleCatalog(rawProducts) ? SAMPLE_PRODUCTS : rawProducts;
-      const settings = settingsSnap.exists
-        ? (settingsSnap.data() as StoreSettings)
-        : DEFAULT_STORE_SETTINGS;
+      const settings = storedSettings ?? DEFAULT_STORE_SETTINGS;
 
       return { categories, products, settings };
     } catch (err) {
       if (isVercelRuntime) throw err;
-      console.warn('Firestore catalog fallback:', err instanceof Error ? err.message : err);
+      console.warn('Supabase catalog fallback:', err instanceof Error ? err.message : err);
     }
   }
 
@@ -182,66 +183,79 @@ export async function getCatalogData(): Promise<{
 }
 
 export async function saveProduct(product: Product): Promise<Product> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('products').doc(product.id).set(stripUndefined(product));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc('products', product.id, stripUndefined(product));
   }
-  const state = readLocalState();
-  const idx = state.products.findIndex((p) => p.id === product.id);
-  if (idx >= 0) {
-    state.products[idx] = product;
-  } else {
-    state.products.push(product);
+  // Local mirror write. Guarded to non-Vercel: on Vercel writeLocalState()
+  // throws by design, and previously that throw escaped AFTER a successful
+  // database write and broke the request.
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.products.findIndex((p) => p.id === product.id);
+    if (idx >= 0) {
+      state.products[idx] = product;
+    } else {
+      state.products.push(product);
+    }
+    writeLocalState(state);
   }
-  writeLocalState(state);
   return product;
 }
 
 export async function deleteProduct(productId: string): Promise<void> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('products').doc(productId).delete();
+  const client = getDataStoreIfReady();
+  if (client) {
+    await deleteDoc('products', productId);
   }
-  const state = readLocalState();
-  state.products = state.products.filter((p) => p.id !== productId);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.products = state.products.filter((p) => p.id !== productId);
+    writeLocalState(state);
+  }
 }
 
 export async function saveCategory(category: Category): Promise<Category> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('categories').doc(category.id).set(stripUndefined(category));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc('categories', category.id, stripUndefined(category));
   }
-  const state = readLocalState();
-  const idx = state.categories.findIndex((c) => c.id === category.id);
-  if (idx >= 0) {
-    state.categories[idx] = category;
-  } else {
-    state.categories.push(category);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.categories.findIndex((c) => c.id === category.id);
+    if (idx >= 0) {
+      state.categories[idx] = category;
+    } else {
+      state.categories.push(category);
+    }
+    state.categories.sort((a, b) => a.sortOrder - b.sortOrder);
+    writeLocalState(state);
   }
-  state.categories.sort((a, b) => a.sortOrder - b.sortOrder);
-  writeLocalState(state);
   return category;
 }
 
 export async function deleteCategory(categoryId: string): Promise<void> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('categories').doc(categoryId).delete();
+  const client = getDataStoreIfReady();
+  if (client) {
+    await deleteDoc('categories', categoryId);
   }
-  const state = readLocalState();
-  state.categories = state.categories.filter((c) => c.id !== categoryId);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.categories = state.categories.filter((c) => c.id !== categoryId);
+    writeLocalState(state);
+  }
 }
 
 export async function saveStoreSettings(settings: StoreSettings): Promise<StoreSettings> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('settings').doc('storefront').set(stripUndefined(settings));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc('settings', 'storefront', stripUndefined(settings));
   }
-  const state = readLocalState();
-  state.settings = settings;
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.settings = settings;
+    writeLocalState(state);
+  }
   return settings;
 }
 
@@ -258,33 +272,38 @@ export async function saveArtworkRecord(
   const localPath = path.join(userDir, `${record.id}_${safeName}`);
   fs.writeFileSync(localPath, buffer);
 
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
+      // File binaries still go to Firebase Storage via the AUTH app —
+      // storage is not part of the Supabase migration; only the artwork
+      // record document moves to Supabase.
       const { app, config } = initFirebaseAdmin();
       if (app && config.storageBucket) {
         const bucket = getStorage(app).bucket(config.storageBucket);
         const file = bucket.file(record.storagePath);
         await file.save(buffer, { contentType: record.contentType, resumable: false });
       }
-      await db.collection('artwork_uploads').doc(record.id).set(stripUndefined(record));
+      await setDoc('artwork_uploads', record.id, stripUndefined(record));
     } catch (err) {
-      console.warn('Firebase Storage/Firestore artwork notice:', err instanceof Error ? err.message : err);
+      console.warn('Firebase Storage/Supabase artwork notice:', err instanceof Error ? err.message : err);
     }
   }
 
-  const state = readLocalState();
-  state.artworks.push(record);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.artworks.push(record);
+    writeLocalState(state);
+  }
   return record;
 }
 
 export async function getArtworkRecord(artworkId: string): Promise<ArtworkRecord | null> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('artwork_uploads').doc(artworkId).get();
-    if (snap.exists) {
-      return snap.data() as ArtworkRecord;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc<ArtworkRecord>('artwork_uploads', artworkId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -296,19 +315,26 @@ export async function updateArtworkStatus(
   status: 'uploaded' | 'approved' | 'revision_requested',
   reviewNote?: string
 ): Promise<ArtworkRecord | null> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('artwork_uploads').doc(artworkId).update({ status, reviewNote: reviewNote || '' });
+  let updatedRecord: ArtworkRecord | null = null;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const existing = await getDoc<ArtworkRecord>('artwork_uploads', artworkId);
+    if (existing) {
+      updatedRecord = { ...existing, status, reviewNote: reviewNote || '' };
+      await setDoc('artwork_uploads', artworkId, stripUndefined(updatedRecord));
+    }
   }
-  const state = readLocalState();
-  const item = state.artworks.find((a) => a.id === artworkId);
-  if (item) {
-    item.status = status;
-    item.reviewNote = reviewNote;
-    writeLocalState(state);
-    return item;
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const item = state.artworks.find((a) => a.id === artworkId);
+    if (item) {
+      item.status = status;
+      item.reviewNote = reviewNote;
+      writeLocalState(state);
+      return item;
+    }
   }
-  return null;
+  return updatedRecord;
 }
 
 export async function readArtworkBuffer(record: ArtworkRecord): Promise<Buffer | null> {
@@ -318,8 +344,8 @@ export async function readArtworkBuffer(record: ArtworkRecord): Promise<Buffer |
   if (fs.existsSync(localPath)) {
     return fs.readFileSync(localPath);
   }
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
       const { app, config } = initFirebaseAdmin();
       if (app && config.storageBucket) {
@@ -334,9 +360,9 @@ export async function readArtworkBuffer(record: ArtworkRecord): Promise<Buffer |
 }
 
 export async function saveOrder(order: Order): Promise<Order> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('orders').doc(order.id).set(stripUndefined(order));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc('orders', order.id, stripUndefined(order));
     if (isVercelRuntime) return order;
   }
   const state = readLocalState();
@@ -354,17 +380,21 @@ export async function updateOrder<T extends { order: Order }>(
   orderId: string,
   update: (current: Order) => T
 ): Promise<T> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const ref = db.collection('orders').doc(orderId);
-    return db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists) throw new Error('Order not found.');
-      const current = snapshot.data() as Order;
-      const result = update(current);
-      if (result.order !== current) transaction.set(ref, stripUndefined(result.order));
-      return result;
-    });
+  const client = getDataStoreIfReady();
+  if (client) {
+    // NOTE: this is a read-modify-write, NOT a transaction. Firestore used
+    // runTransaction() here; the Supabase document tables have no equivalent
+    // in this layer. At this store's order volume the race window (two
+    // payment callbacks for the same order landing in the same instant) is
+    // acceptable — payment events are deduplicated atomically in
+    // recordPaymentEventIfNew before updateOrder is called.
+    const current = await getDoc<Order>('orders', orderId);
+    if (!current) throw new Error('Order not found.');
+    const result = update(current);
+    if (result.order !== current) {
+      await setDoc('orders', orderId, stripUndefined(result.order));
+    }
+    return result;
   }
   if (isVercelRuntime) throw new Error('Order storage is unavailable.');
 
@@ -381,11 +411,11 @@ export async function updateOrder<T extends { order: Order }>(
 }
 
 export async function getOrderById(orderId: string): Promise<Order | null> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('orders').doc(orderId).get();
-    if (snap.exists) {
-      return snap.data() as Order;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc<Order>('orders', orderId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -393,15 +423,11 @@ export async function getOrderById(orderId: string): Promise<Order | null> {
 }
 
 export async function getOrderByRazorpayOrderId(razorpayOrderId: string): Promise<Order | null> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db
-      .collection('orders')
-      .where('razorpayOrderId', '==', razorpayOrderId)
-      .limit(1)
-      .get();
-    if (!snap.empty) {
-      return snap.docs[0].data() as Order;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDocByColumn<Order>('orders', 'razorpay_order_id', razorpayOrderId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -409,14 +435,12 @@ export async function getOrderByRazorpayOrderId(razorpayOrderId: string): Promis
 }
 
 export async function listOrdersForUser(userId: string): Promise<Order[]> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db
-      .collection('orders')
-      .where('userId', '==', userId)
-      .orderBy('createdAt', 'desc')
-      .get();
-    return snap.docs.map((d) => d.data()) as Order[];
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getDocsByColumn<Order>('orders', 'user_id', userId, {
+      orderBy: 'created_at_text',
+      ascending: false,
+    });
   }
   const state = readLocalState();
   return state.orders
@@ -425,27 +449,20 @@ export async function listOrdersForUser(userId: string): Promise<Order[]> {
 }
 
 export async function listAllOrders(): Promise<Order[]> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('orders').orderBy('createdAt', 'desc').get();
-    return snap.docs.map((d) => d.data()) as Order[];
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getAllDocs<Order>('orders', { orderBy: 'created_at_text', ascending: false });
   }
   const state = readLocalState();
   return [...state.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 export async function recordPaymentEventIfNew(event: PaymentEventRecord): Promise<boolean> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const ref = db.collection('payment_events').doc(event.id);
-    return await db.runTransaction(async (tx) => {
-      const docSnap = await tx.get(ref);
-      if (docSnap.exists) {
-        return false;
-      }
-      tx.set(ref, event);
-      return true;
-    });
+  const client = getDataStoreIfReady();
+  if (client) {
+    // Atomic insert-if-absent: the upsert with ignoreDuplicates inserts only
+    // when the event id is new, and the returned row tells us which happened.
+    return insertDocIfAbsent('payment_events', event.id, stripUndefined(event));
   }
   const state = readLocalState();
   if (state.paymentEvents.some((e) => e.id === event.id)) {
@@ -457,27 +474,29 @@ export async function recordPaymentEventIfNew(event: PaymentEventRecord): Promis
 }
 
 export async function saveQuote(quote: QuoteRequest): Promise<QuoteRequest> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('quotes').doc(quote.id).set(stripUndefined(quote));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc('quotes', quote.id, stripUndefined(quote));
   }
-  const state = readLocalState();
-  const idx = state.quotes.findIndex((q) => q.id === quote.id);
-  if (idx >= 0) {
-    state.quotes[idx] = quote;
-  } else {
-    state.quotes.unshift(quote);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.quotes.findIndex((q) => q.id === quote.id);
+    if (idx >= 0) {
+      state.quotes[idx] = quote;
+    } else {
+      state.quotes.unshift(quote);
+    }
+    writeLocalState(state);
   }
-  writeLocalState(state);
   return quote;
 }
 
 export async function getQuoteById(quoteId: string): Promise<QuoteRequest | null> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('quotes').doc(quoteId).get();
-    if (snap.exists) {
-      return snap.data() as QuoteRequest;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc<QuoteRequest>('quotes', quoteId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -485,14 +504,12 @@ export async function getQuoteById(quoteId: string): Promise<QuoteRequest | null
 }
 
 export async function listQuotesForUser(userId: string): Promise<QuoteRequest[]> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db
-      .collection('quotes')
-      .where('userId', '==', userId)
-      .orderBy('createdAt', 'desc')
-      .get();
-    return snap.docs.map((d) => d.data()) as QuoteRequest[];
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getDocsByColumn<QuoteRequest>('quotes', 'user_id', userId, {
+      orderBy: 'created_at_text',
+      ascending: false,
+    });
   }
   const state = readLocalState();
   return state.quotes
@@ -501,21 +518,20 @@ export async function listQuotesForUser(userId: string): Promise<QuoteRequest[]>
 }
 
 export async function listAllQuotes(): Promise<QuoteRequest[]> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('quotes').orderBy('createdAt', 'desc').get();
-    return snap.docs.map((d) => d.data()) as QuoteRequest[];
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getAllDocs<QuoteRequest>('quotes', { orderBy: 'created_at_text', ascending: false });
   }
   const state = readLocalState();
   return [...state.quotes].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 export async function getUserProfile(uid: string, email: string): Promise<UserProfile> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection('users').doc(uid).get();
-    if (snap.exists) {
-      return snap.data() as UserProfile;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc<UserProfile>('users', uid);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -532,14 +548,13 @@ export async function getUserProfile(uid: string, email: string): Promise<UserPr
     updatedAt: now,
   };
   if (isVercelRuntime) {
-    if (!db) return created;
-    const ref = db.collection('users').doc(uid);
-    return db.runTransaction(async (transaction) => {
-      const existing = await transaction.get(ref);
-      if (existing.exists) return existing.data() as UserProfile;
-      transaction.set(ref, created);
-      return created;
-    });
+    if (!client) return created;
+    // Insert-if-absent, then return whatever is stored (another request may
+    // have created the profile first) — same contract as the old Firestore
+    // transaction, without a transaction primitive.
+    await insertDocIfAbsent('users', uid, stripUndefined(created));
+    const stored = await getDoc<UserProfile>('users', uid);
+    return stored ?? created;
   }
   state.profiles[uid] = created;
   writeLocalState(state);
@@ -547,9 +562,13 @@ export async function getUserProfile(uid: string, email: string): Promise<UserPr
 }
 
 export async function saveUserProfile(profile: UserProfile): Promise<UserProfile> {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection('users').doc(profile.uid).set(stripUndefined(profile), { merge: true });
+  const client = getDataStoreIfReady();
+  if (client) {
+    // Firestore { merge: true } equivalent: shallow-merge the stored
+    // document with the incoming profile, then upsert the result.
+    const stored = await getDoc<UserProfile>('users', profile.uid);
+    const merged = stored ? { ...stored, ...profile } : profile;
+    await setDoc('users', profile.uid, stripUndefined(merged));
     if (isVercelRuntime) return profile;
   }
   const state = readLocalState();

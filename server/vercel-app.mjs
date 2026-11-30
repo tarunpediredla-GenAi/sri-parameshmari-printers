@@ -148,20 +148,102 @@ ${brandBrief.trim()}`);
 // server/firebaseAdmin.ts
 import fs from "node:fs";
 import path from "node:path";
-import {
-  applicationDefault,
-  cert,
-  getApp,
-  initializeApp
-} from "firebase-admin/app";
+import { getApp, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+
+// server/supabase.ts
+import { createClient } from "@supabase/supabase-js";
+var cachedClient = null;
+var clientResolved = false;
+function getSupabase() {
+  if (clientResolved) {
+    return cachedClient;
+  }
+  clientResolved = true;
+  const url = process.env.SUPABASE_URL?.trim();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceRoleKey) {
+    cachedClient = null;
+    return null;
+  }
+  cachedClient = createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  return cachedClient;
+}
+function getDataStoreIfReady() {
+  return getSupabase();
+}
+function requireClient() {
+  const client = getSupabase();
+  if (!client) {
+    throw new Error("Supabase data store is not configured.");
+  }
+  return client;
+}
+async function getDoc(table, id) {
+  const client = getSupabase();
+  if (!client) return null;
+  const { data, error } = await client.from(table).select("data").eq("id", id).maybeSingle();
+  if (error) throw error;
+  return data?.data ?? null;
+}
+async function getAllDocs(table, options) {
+  const client = getSupabase();
+  if (!client) return [];
+  let query = client.from(table).select("data");
+  if (options?.orderBy) {
+    query = query.order(options.orderBy, { ascending: options.ascending ?? true });
+  }
+  const { data, error } = await query;
+  if (error) throw error;
+  return (data ?? []).map((row) => row.data);
+}
+async function setDoc(table, id, doc) {
+  const client = requireClient();
+  const { error } = await client.from(table).upsert(
+    { id, data: doc, updated_at: (/* @__PURE__ */ new Date()).toISOString() },
+    { onConflict: "id" }
+  );
+  if (error) throw error;
+}
+async function deleteDoc(table, id) {
+  const client = requireClient();
+  const { error } = await client.from(table).delete().eq("id", id);
+  if (error) throw error;
+}
+async function insertDocIfAbsent(table, id, doc) {
+  const client = requireClient();
+  const { data, error } = await client.from(table).upsert(
+    { id, data: doc, updated_at: (/* @__PURE__ */ new Date()).toISOString() },
+    { onConflict: "id", ignoreDuplicates: true }
+  ).select("id");
+  if (error) throw error;
+  return (data?.length ?? 0) > 0;
+}
+async function getDocByColumn(table, column, value) {
+  const client = getSupabase();
+  if (!client) return null;
+  const { data, error } = await client.from(table).select("data").eq(column, value).limit(1).maybeSingle();
+  if (error) throw error;
+  return data?.data ?? null;
+}
+async function getDocsByColumn(table, column, value, options) {
+  const client = getSupabase();
+  if (!client) return [];
+  let query = client.from(table).select("data").eq(column, value);
+  if (options?.orderBy) {
+    query = query.order(options.orderBy, { ascending: options.ascending ?? true });
+  }
+  const { data, error } = await query;
+  if (error) throw error;
+  return (data ?? []).map((row) => row.data);
+}
+
+// server/firebaseAdmin.ts
 var configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
 var appletConfig = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : { projectId: process.env.FIREBASE_PROJECT_ID || "famous-campaign-mcbh2" };
 var adminApp = null;
-var adminFirestore = null;
-var hasServiceAccount = false;
-var dataProjectId = null;
 function getNamedApp(name) {
   try {
     return getApp(name);
@@ -170,57 +252,30 @@ function getNamedApp(name) {
   }
 }
 function initFirebaseAdmin() {
-  if (adminApp) {
-    return {
-      app: adminApp,
-      db: adminFirestore,
-      hasServiceAccount,
-      config: appletConfig,
-      dataProjectId
-    };
-  }
-  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  const credFile = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  try {
-    adminApp = getNamedApp("auth") ?? initializeApp(
-      {
-        projectId: appletConfig.projectId,
-        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket
-      },
-      "auth"
-    );
-    const dataApp = getNamedApp("data");
-    if (dataApp) {
-      adminFirestore = getFirestore(dataApp);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-      dataProjectId = dataApp.options.projectId ?? null;
-    } else if (rawJson) {
-      const parsed = JSON.parse(rawJson);
-      dataProjectId = parsed.project_id || process.env.FIREBASE_DATA_PROJECT_ID || "sri-parameshmari-printers";
-      const app2 = initializeApp(
-        { credential: cert(parsed), projectId: dataProjectId },
-        "data"
+  if (!adminApp) {
+    try {
+      adminApp = getNamedApp("auth") ?? initializeApp(
+        {
+          projectId: appletConfig.projectId,
+          storageBucket: process.env.FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket
+        },
+        "auth"
       );
-      adminFirestore = getFirestore(app2);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-    } else if (credFile && fs.existsSync(credFile)) {
-      const app2 = initializeApp({ credential: applicationDefault() }, "data");
-      adminFirestore = getFirestore(app2);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-      dataProjectId = app2.options.projectId ?? null;
+    } catch (err) {
+      console.warn("Firebase Admin initialization notice:", err instanceof Error ? err.message : err);
     }
-  } catch (err) {
-    console.warn("Firebase Admin initialization notice:", err instanceof Error ? err.message : err);
   }
   return {
     app: adminApp,
-    db: adminFirestore,
-    hasServiceAccount,
     config: appletConfig,
-    dataProjectId
+    // Historically "a Firestore service account is configured". It now means
+    // "the server data store is configured" (Supabase URL + service-role
+    // key) — server.ts reports this as `firebaseAdminConfigured` in the
+    // /api/config/status payload, whose shape is unchanged.
+    hasServiceAccount: Boolean(getSupabase()),
+    // No Firestore data project exists anymore; kept in the return shape so
+    // the status payload keeps its `firebaseDataProjectId` key (now null).
+    dataProjectId: null
   };
 }
 async function verifyBearerToken(authHeader) {
@@ -231,7 +286,7 @@ async function verifyBearerToken(authHeader) {
   if (!idToken) {
     return null;
   }
-  const { app: app2, db, hasServiceAccount: adminReady } = initFirebaseAdmin();
+  const { app: app2 } = initFirebaseAdmin();
   if (!app2) {
     return null;
   }
@@ -241,13 +296,16 @@ async function verifyBearerToken(authHeader) {
   if (!isAdmin && decoded.email && decoded.email_verified && decoded.email.toLowerCase() === bootstrapAdminEmail) {
     isAdmin = true;
   }
-  if (!isAdmin && adminReady && db) {
-    try {
-      const adminDoc = await db.collection("admins").doc(decoded.uid).get();
-      if (adminDoc.exists) {
-        isAdmin = true;
+  if (!isAdmin) {
+    const supabase = getSupabase();
+    if (supabase) {
+      try {
+        const { data, error } = await supabase.from("admins").select("id").eq("id", decoded.uid).maybeSingle();
+        if (!error && data) {
+          isAdmin = true;
+        }
+      } catch {
       }
-    } catch {
     }
   }
   return {
@@ -441,24 +499,87 @@ var SAMPLE_CATEGORIES = [
 ];
 var SAMPLE_PRODUCTS = [
   {
-    id: "prod-ecommerce-website-design",
-    title: "Modern Business & E-Commerce Website Design Prompt",
-    slug: "modern-business-ecommerce-website-design",
+    id: "prod-enterprise-website-design",
+    title: "Enterprise E-Commerce & Brand Website Design Suite",
+    slug: "enterprise-ecommerce-brand-website-design",
     categoryId: "cat-website-designs",
     categoryName: "Website Designs",
-    shortDescription: "Sample Design \xB7 Full responsive storefront layout, color tokens, typography & component prompt.",
-    description: "Sample digital design package. Purchasing unlocks a detailed, production-ready website UI/UX prompt covering responsive navigation, two-column hero with featured spotlight, product grid, checkout architecture, and color tokens so you can generate the exact website design in seconds.",
-    imageUrl: "/images/website-designs.jpg",
-    basePricePaise: 49900,
-    compareAtPricePaise: 99900,
+    shortDescription: "Flagship multi-page e-commerce architecture, design system tokens, PDP configurator & admin dashboard UI.",
+    description: "Our flagship \u20B920,000 enterprise website design package. Purchasing unlocks a comprehensive, production-tested UI/UX architecture prompt covering sticky editorial navigation, high-conversion split hero, category architecture, filterable catalog, product configurator, checkout flow, customer dashboard, and dark/light design tokens.",
+    imageUrl: "/images/enterprise-website-design.jpg",
+    basePricePaise: 2e6,
+    compareAtPricePaise: 28e5,
     turnaroundDays: "Instant Prompt Unlock",
     artworkRequired: false,
     featured: true,
     published: true,
-    isSampleData: true,
+    isSampleData: false,
+    promptToolHint: "Works with AI App Builders, Figma AI, Claude, ChatGPT, and Gemini",
+    promptInstructions: "1. Copy the unlocked enterprise website prompt below.\n2. Replace [BRAND_NAME], [PRIMARY_OFFERING], [CURRENCY], and [CONTACT_EMAIL] with your brand details.\n3. Paste into your preferred AI web builder or UI tool to generate the complete multi-page storefront design.",
+    designPrompt: "Design and architect an enterprise editorial e-commerce website for [BRAND_NAME] specializing in [PRIMARY_OFFERING]. Visual system: Sage Mist neutral canvas (#F2F5F1), Deep Walnut structural anchors (#231710 / #3A261B), Botanical Sage accents (#3D5A4C), and Warm Amber primary CTAs (#F59E0B), paired with Fraunces editorial display serif, Plus Jakarta Sans UI copy, and JetBrains Mono tabular pricing. Deliver: 1) Single-row sticky navigation with wordmark, 5 links, live search, and cart drawer trigger. 2) Split-column hero with editorial headline, dual CTAs, category strip, and interactive product spotlight card. 3) 6-category showcase grid and 3-column 4:3 product catalog with price & category filters. 4) Sticky gallery Product Detail configurator with live tier pricing. 5) Cart, checkout, customer order history, and admin catalog management views.",
+    optionGroups: [
+      {
+        id: "scope",
+        name: "Architecture Scope",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "multi-store", label: "Full Multi-Page Storefront", priceDeltaPaise: 0 },
+          { id: "store-admin", label: "Storefront + Admin & Analytics", priceDeltaPaise: 5e5 },
+          { id: "marketplace", label: "Multi-Vendor Marketplace UI", priceDeltaPaise: 1e6 }
+        ]
+      },
+      {
+        id: "style",
+        name: "Aesthetic System",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "sage-walnut", label: "Walnut, Sage & Amber Editorial", priceDeltaPaise: 0 },
+          { id: "monochrome-luxe", label: "Monochrome Luxury Minimal", priceDeltaPaise: 25e4 }
+        ]
+      },
+      {
+        id: "delivery",
+        name: "Prompt Delivery Mode",
+        type: "custom",
+        required: true,
+        choices: [
+          { id: "instant", label: "Instant Master Prompt Unlock", priceDeltaPaise: 0 },
+          {
+            id: "tailored",
+            label: "Instant + Studio-Tailored Brief",
+            priceDeltaPaise: 3e5,
+            turnaroundDaysDelta: 1
+          }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Single Brand License", multiplier: 1 },
+      { quantity: 3, label: "3 Concept Variations", multiplier: 1.35, discountLabel: "Save 55%" },
+      { quantity: 5, label: "Agency Commercial Pack", multiplier: 1.6, discountLabel: "Save 68%" }
+    ]
+  },
+  {
+    id: "prod-ecommerce-website-design",
+    title: "Modern Business & Portfolio Website Design Prompt",
+    slug: "modern-business-ecommerce-website-design",
+    categoryId: "cat-website-designs",
+    categoryName: "Website Designs",
+    shortDescription: "Clean responsive business website layout, color tokens, typography scale & lead-capture sections.",
+    description: "A sharp \u20B95,000 business website design package built for studios, clinics, consultants, and retail brands. Purchasing unlocks a production-ready website UI/UX prompt covering responsive navigation, two-column hero with featured spotlight, service showcase grid, FAQ accordion, and structured contact footer.",
+    imageUrl: "/images/website-designs.jpg",
+    basePricePaise: 5e5,
+    compareAtPricePaise: 75e4,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: true,
+    published: true,
+    isSampleData: false,
     promptToolHint: "Works with AI App Builders, ChatGPT, Claude, Gemini, and Figma AI",
     promptInstructions: "1. Copy the unlocked prompt below.\n2. Replace [BRAND_NAME], [PRIMARY_OFFERING], and [CONTACT_EMAIL] with your brand details.\n3. Paste into your preferred AI website builder or UI design tool to generate the complete responsive website design.",
-    designPrompt: "Design and build a responsive editorial e-commerce website for [BRAND_NAME] specializing in [PRIMARY_OFFERING]. Use a grounded Sage Green (#F2F5F1 canvas, #3D5A4C accents), deep Walnut Brown (#231710 / #3A261B headers & anchors), and warm Amber Glow (#F59E0B primary CTAs) palette. Structure: 1) Sticky top navbar with brand mark, primary links, live search bar, and cart count badge. 2) Two-column hero on deep walnut-to-sage gradient featuring bold display typography, two CTA buttons, quick category chips, and an interactive Featured Spotlight card on the right. 3) Category showcase grid, filterable Shop grid with 4:3 cards, Product Configurator view, Cart & Checkout flow, and FAQ accordion + structured 4-column footer.",
+    designPrompt: "Design and build a responsive editorial business website for [BRAND_NAME] specializing in [PRIMARY_OFFERING]. Use a grounded Sage Green (#F2F5F1 canvas, #3D5A4C accents), deep Walnut Brown (#231710 / #3A261B headers & anchors), and warm Amber Glow (#F59E0B primary CTAs) palette. Structure: 1) Sticky top navbar with brand mark, primary links, and primary CTA. 2) Two-column hero featuring bold Fraunces display typography, dual CTAs, and an interactive Featured Spotlight card. 3) Service & category showcase grid, 4:3 portfolio cards, interactive FAQ accordion, and a structured 4-column contact footer.",
     optionGroups: [
       {
         id: "scope",
@@ -467,8 +588,8 @@ var SAMPLE_PRODUCTS = [
         required: true,
         choices: [
           { id: "landing", label: "Single Landing Page Prompt", priceDeltaPaise: 0 },
-          { id: "multi-store", label: "Multi-Page Storefront Prompt", priceDeltaPaise: 2e4 },
-          { id: "full-saas", label: "Storefront + Admin Dashboard Prompt", priceDeltaPaise: 4e4 }
+          { id: "multi-store", label: "5-Page Business Website Prompt", priceDeltaPaise: 25e4 },
+          { id: "full-saas", label: "Booking & Lead Portal Prompt", priceDeltaPaise: 5e5 }
         ]
       },
       {
@@ -478,7 +599,7 @@ var SAMPLE_PRODUCTS = [
         required: true,
         choices: [
           { id: "sage-walnut", label: "Sage Green, Walnut & Amber Glow", priceDeltaPaise: 0 },
-          { id: "minimal-editorial", label: "Minimalist Luxury Editorial", priceDeltaPaise: 1e4 }
+          { id: "minimal-editorial", label: "Minimalist Luxury Editorial", priceDeltaPaise: 1e5 }
         ]
       },
       {
@@ -491,7 +612,7 @@ var SAMPLE_PRODUCTS = [
           {
             id: "tailored",
             label: "Instant + Studio-Tailored Prompt",
-            priceDeltaPaise: 2e4,
+            priceDeltaPaise: 15e4,
             turnaroundDaysDelta: 1
           }
         ]
@@ -501,6 +622,299 @@ var SAMPLE_PRODUCTS = [
       { quantity: 1, label: "Personal License", multiplier: 1 },
       { quantity: 3, label: "3 Prompt Variations", multiplier: 1.4, discountLabel: "Save 53%" },
       { quantity: 5, label: "Agency Commercial Pack", multiplier: 1.7, discountLabel: "Save 66%" }
+    ]
+  },
+  {
+    id: "prod-luxury-business-card-suite",
+    title: "Executive Gold-Foil & Corporate Identity Card Suite",
+    slug: "executive-gold-foil-business-card-suite",
+    categoryId: "cat-business-cards",
+    categoryName: "Business Card Designs",
+    shortDescription: "Double-sided visiting card, embossed monogram crest, QR contact back & print-ready bleed layout.",
+    description: "Crafted for founders, law firms, architects, and boutique brands at \u20B95,000. Unlocks front-and-back visiting card art direction with matte textured stock styling, precision gold-foil monogram hierarchy, balanced typographic spacing, and optional corporate letterhead + envelope coordination.",
+    imageUrl: "/images/business-cards.jpg",
+    basePricePaise: 5e5,
+    compareAtPricePaise: 7e5,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: true,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with Midjourney, Ideogram, Adobe Firefly, Illustrator AI, and Canva",
+    promptInstructions: "1. Copy the unlocked visiting card design prompt.\n2. Insert [FULL_NAME], [ROLE_TITLE], [COMPANY_NAME], [PHONE], and [WEBSITE].\n3. Generate front and back print-ready compositions at 3.5x2 inch aspect ratio with 3mm bleed.",
+    designPrompt: "Create a luxury double-sided corporate business card design (3.5 x 2 inches, 300 DPI CMYK print layout) for [COMPANY_NAME]. Front side: deep espresso walnut matte card stock (#231710) with centered hot-stamped brushed gold foil geometric monogram and refined serif wordmark. Back side: warm ivory cotton paper (#F7F6F2) with left-aligned typographic grid displaying [FULL_NAME], [ROLE_TITLE], [PHONE], [EMAIL], and [WEBSITE] alongside a minimalist framed QR code in the bottom-right corner. Clean margins, zero visual clutter, studio tactile presentation.",
+    optionGroups: [
+      {
+        id: "format",
+        name: "Card Format",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "standard-dual", label: "Double-Sided Horizontal (3.5\xD72 in)", priceDeltaPaise: 0 },
+          { id: "square-qr", label: "Square Boutique + QR Back", priceDeltaPaise: 1e5 },
+          { id: "exec-stationery", label: "Card + Letterhead & Envelope Set", priceDeltaPaise: 35e4 }
+        ]
+      },
+      {
+        id: "finish",
+        name: "Finish Aesthetic",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "walnut-gold", label: "Matte Walnut & Brushed Gold Foil", priceDeltaPaise: 0 },
+          { id: "cotton-letterpress", label: "Ivory Cotton & Debossed Ink", priceDeltaPaise: 1e5 }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Single Executive Pack", multiplier: 1 },
+      { quantity: 3, label: "3 Style Variations", multiplier: 1.35, discountLabel: "Save 55%" },
+      { quantity: 5, label: "Team & Agency Pack", multiplier: 1.65, discountLabel: "Save 67%" }
+    ]
+  },
+  {
+    id: "prod-corporate-brochure-flyer-pack",
+    title: "Corporate Tri-Fold Brochure & Product Catalogue Design",
+    slug: "corporate-trifold-brochure-catalogue-design",
+    categoryId: "cat-flyers-brochures",
+    categoryName: "Flyer & Brochure Designs",
+    shortDescription: "Editorial tri-fold & multi-page company profile layouts with structured pricing tables and photo grids.",
+    description: "Structured commercial brochure and catalogue design system priced at \u20B98,000. Ideal for manufacturers, real-estate developers, hospitality venues, and B2B service providers needing crisp 6-panel tri-folds or multi-page lookbooks ready for offset printing or digital PDF sharing.",
+    imageUrl: "/images/flyers-brochures.jpg",
+    basePricePaise: 8e5,
+    compareAtPricePaise: 11e5,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: true,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with InDesign AI, Figma, Canva Magic Design, ChatGPT, and Gemini",
+    promptInstructions: "1. Copy the unlocked brochure layout prompt.\n2. Replace [COMPANY_NAME], [SERVICES_LIST], and [OFFER_HIGHLIGHTS].\n3. Use the panel-by-panel wireframe breakdown to lay out your print or interactive PDF brochure.",
+    designPrompt: "Design a 6-panel A4 tri-fold corporate brochure and matching promotional flyer for [COMPANY_NAME]. Use an editorial Swiss grid with generous whitespace, deep charcoal-walnut headlines (#2B1D14), sage structural callouts (#3D5A4C), and amber accent dividers (#F59E0B). Cover panel: full-bleed architectural hero image with measured dark scrim and balanced serif title. Inside spread: 3 structured columns covering Company Overview, Core Capabilities ([SERVICES_LIST]), and transparent INR specification tables with tabular numerals. Back panel: location details, helpline, and scannable QR code.",
+    optionGroups: [
+      {
+        id: "layout",
+        name: "Layout Format",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "trifold-a4", label: "Tri-Fold A4 Brochure + A5 Flyer", priceDeltaPaise: 0 },
+          { id: "profile-12p", label: "12-Page Company Profile Layout", priceDeltaPaise: 4e5 },
+          { id: "catalogue-24p", label: "24-Page Product Lookbook & Rate Card", priceDeltaPaise: 7e5 }
+        ]
+      },
+      {
+        id: "style",
+        name: "Editorial Direction",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "corporate-grid", label: "Modern Swiss Corporate Grid", priceDeltaPaise: 0 },
+          { id: "magazine-spread", label: "Luxury Editorial Magazine Spread", priceDeltaPaise: 15e4 }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Standard Brand License", multiplier: 1 },
+      { quantity: 3, label: "3 Campaign Variants", multiplier: 1.4, discountLabel: "Save 53%" },
+      { quantity: 5, label: "Agency Commercial Pack", multiplier: 1.7, discountLabel: "Save 66%" }
+    ]
+  },
+  {
+    id: "prod-exhibition-banner-signage-suite",
+    title: "Exhibition Booth, Roll-Up Standee & Storefront Signage Suite",
+    slug: "exhibition-banner-standee-signage-suite",
+    categoryId: "cat-banners-signage",
+    categoryName: "Banner & Signage Designs",
+    shortDescription: "High-visibility 6\xD73 ft standees, exhibition backdrops, retail fascia signboards & directional signage.",
+    description: "Command attention at trade shows, retail launches, and storefronts with our \u20B912,000 large-format banner and signage design suite. Delivers exact distance-legibility typography scales, focal hierarchy, high-contrast color framing, and multi-aspect layout specifications.",
+    imageUrl: "/images/banners-signage.jpg",
+    basePricePaise: 12e5,
+    compareAtPricePaise: 165e4,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: true,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with Midjourney, Adobe Firefly, Illustrator AI, and Figma",
+    promptInstructions: "1. Copy the unlocked large-format signage prompt.\n2. Replace [BRAND_NAME], [HEADLINE_MESSAGE], and [BOOTH_OR_STORE_LOCATION].\n3. Apply the specified viewing-distance type hierarchy for crisp large-format printing.",
+    designPrompt: "Design a cohesive large-format exhibition and storefront signage kit for [BRAND_NAME] featuring: 1) Vertical 6x3 ft roll-up standee with top eye-level brand crest, bold 3-word headline ([HEADLINE_MESSAGE]) readable from 15 feet, crisp product photography centerpiece, and clean contact strip at waist height. 2) 10x8 ft trade-show backdrop wall with dark walnut-to-forest gradient, subtle architectural linework, and warm amber lighting accents. 3) Illuminated storefront fascia signboard design with high-contrast serif wordmark and generous negative space.",
+    optionGroups: [
+      {
+        id: "coverage",
+        name: "Signage Coverage",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "standee-fascia", label: "Roll-Up Standee + Fascia Board", priceDeltaPaise: 0 },
+          { id: "trade-booth", label: "Full Trade-Show Booth Backdrop", priceDeltaPaise: 5e5 },
+          { id: "retail-kit", label: "Complete Retail Store Signage Kit", priceDeltaPaise: 8e5 }
+        ]
+      },
+      {
+        id: "aesthetic",
+        name: "Visual Style",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "architectural", label: "High-Contrast Architectural", priceDeltaPaise: 0 },
+          { id: "heritage-glow", label: "Warm Illuminated Heritage", priceDeltaPaise: 15e4 }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Single Venue License", multiplier: 1 },
+      { quantity: 3, label: "3 Size Adaptations", multiplier: 1.35, discountLabel: "Save 55%" },
+      { quantity: 5, label: "Multi-Branch Franchise Pack", multiplier: 1.6, discountLabel: "Save 68%" }
+    ]
+  },
+  {
+    id: "prod-packaging-label-design-system",
+    title: "Artisanal Packaging, Die-Cut Sticker & Bottle Label System",
+    slug: "artisanal-packaging-sticker-label-system",
+    categoryId: "cat-stickers-labels",
+    categoryName: "Sticker & Label Designs",
+    shortDescription: "Cohesive D2C bottle labels, folding carton dielines, metallic tamper seals & die-cut sticker sheets.",
+    description: "Built for D2C skincare, organic foods, coffee roasters, and gourmet gifting brands at \u20B915,000. Unlocks a complete packaging and label design system with front-label hierarchy, nutrition/ingredient back-panel grids, metallic foil seal badges, and retail box styling.",
+    imageUrl: "/images/packaging-label-system.jpg",
+    basePricePaise: 15e5,
+    compareAtPricePaise: 2e6,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: true,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with Midjourney, Adobe Firefly, Illustrator AI, Figma, and Packdora",
+    promptInstructions: "1. Copy the unlocked packaging & label system prompt.\n2. Fill in [BRAND_NAME], [PRODUCT_SKU], [NET_WEIGHT], and [KEY_INGREDIENTS].\n3. Use the included material finish notes (matte uncoated stock + gold foil) when generating mockups or print proofs.",
+    designPrompt: "Create a minimalist luxury D2C product packaging and label system for [BRAND_NAME] ([PRODUCT_SKU], [NET_WEIGHT]). Include: 1) Amber glass bottle front wrap label on cream cotton textured paper with brushed gold-foil crest, balanced serif product title, botanical subtitle, and fine hairline border. 2) Rigid matte sage-green folding carton box with debossed monogram on the top flap and clean ingredient/barcode panel on the rear. 3) Matching 40mm circular gold-foil tamper-seal sticker roll designed for unboxing elegance.",
+    optionGroups: [
+      {
+        id: "sku-scope",
+        name: "SKU Coverage",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "core-3", label: "Core 3-SKU Label Suite", priceDeltaPaise: 0 },
+          { id: "line-6", label: "6-SKU Full Product Line", priceDeltaPaise: 5e5 },
+          { id: "box-seals", label: "Box Dieline + Foil Seals + Labels", priceDeltaPaise: 8e5 }
+        ]
+      },
+      {
+        id: "finish",
+        name: "Finish Direction",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "botanical-foil", label: "Botanical Matte & Embossed Foil", priceDeltaPaise: 0 },
+          { id: "apothecary", label: "Minimal Apothecary Glass Style", priceDeltaPaise: 2e5 }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Single Brand Line", multiplier: 1 },
+      { quantity: 3, label: "3 Variant Colorways", multiplier: 1.3, discountLabel: "Save 57%" },
+      { quantity: 5, label: "D2C Agency Pack", multiplier: 1.6, discountLabel: "Save 68%" }
+    ]
+  },
+  {
+    id: "prod-royal-wedding-invitation-suite",
+    title: "Royal Heritage Wedding Invitation & Multi-Event Card Suite",
+    slug: "royal-heritage-wedding-invitation-suite",
+    categoryId: "cat-invitations",
+    categoryName: "Invitation & Card Designs",
+    shortDescription: "Bespoke wedding card suite with ceremony itinerary inserts, RSVP card, monogram crest & digital WhatsApp invite.",
+    description: "Celebrate milestone occasions with our \u20B910,000 bespoke invitation design suite. Covers the main ceremony invitation, sangeet/reception inserts, custom couple monogram crest, RSVP card, envelope liner artwork, and mobile-optimized digital invitation format.",
+    imageUrl: "/images/invitations-cards.jpg",
+    basePricePaise: 1e6,
+    compareAtPricePaise: 14e5,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: false,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with Midjourney, Ideogram, Canva, Adobe Firefly, and Figma",
+    promptInstructions: "1. Copy the unlocked wedding suite prompt.\n2. Replace [COUPLE_NAMES], [CEREMONY_DATES], [VENUE_CITY], and [FAMILY_HOST_NAMES].\n3. Generate matching print cards (5x7 in) and vertical 9:16 digital invites.",
+    designPrompt: "Design a royal Indian heritage wedding invitation suite for [COUPLE_NAMES] taking place on [CEREMONY_DATES] at [VENUE_CITY]. Aesthetic: fine ivory handmade cotton paper framed by delicate temple-arch gold-foil border motifs, deep emerald-sage accents (#2E4035), and custom intertwined couple initials monogram at top center. Include coordinated layouts for: 1) Main Muhurtham/Ceremony Invitation (5x7 in). 2) Reception & Sangeet Insert Card with graceful serif calligraphy hierarchy. 3) RSVP & Venue Map Card. 4) Matching 9:16 mobile WhatsApp digital invite screen.",
+    optionGroups: [
+      {
+        id: "suite-size",
+        name: "Invitation Suite Size",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "core-3card", label: "Main Invite + RSVP + Save-the-Date", priceDeltaPaise: 0 },
+          { id: "box-5card", label: "5-Card Ceremony Box Suite", priceDeltaPaise: 4e5 },
+          { id: "print-digital", label: "Full Print Suite + Digital Invite", priceDeltaPaise: 7e5 }
+        ]
+      },
+      {
+        id: "art-direction",
+        name: "Art Direction",
+        type: "finish",
+        required: true,
+        choices: [
+          { id: "temple-gold", label: "South Indian Temple Gold & Emerald", priceDeltaPaise: 0 },
+          { id: "floral-foil", label: "Minimal Floral Watercolor & Foil", priceDeltaPaise: 15e4 }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Personal Event License", multiplier: 1 },
+      { quantity: 3, label: "3 Theme Drafts", multiplier: 1.35, discountLabel: "Save 55%" },
+      { quantity: 5, label: "Event Planner Studio Pack", multiplier: 1.6, discountLabel: "Save 68%" }
+    ]
+  },
+  {
+    id: "prod-complete-brand-identity-package",
+    title: "Complete 360\xB0 Brand Identity, Website & Stationery Design Kit",
+    slug: "complete-360-brand-identity-website-kit",
+    categoryId: "cat-website-designs",
+    categoryName: "Website Designs",
+    shortDescription: "All-in-one \u20B920,000 master brand kit: website UI, logo system, visiting cards, letterheads & brand book.",
+    description: "Our all-inclusive \u20B920,000 complete brand launch kit designed for ambitious new companies and rebrands. Unlocks synchronized design prompts across digital and print touchpoints\u2014ensuring your website, logo mark, typography book, business cards, letterheads, and packaging speak one unmistakable visual language.",
+    imageUrl: "/images/complete-brand-kit.jpg",
+    basePricePaise: 2e6,
+    compareAtPricePaise: 3e6,
+    turnaroundDays: "Instant Prompt Unlock",
+    artworkRequired: false,
+    featured: false,
+    published: true,
+    isSampleData: false,
+    promptToolHint: "Works with AI App Builders, Figma AI, Midjourney, Claude, and Gemini",
+    promptInstructions: "1. Copy the unlocked 360\xB0 Brand Identity master bundle.\n2. Replace [BRAND_NAME], [INDUSTRY], [BRAND_VALUES], and [TARGET_AUDIENCE].\n3. Run Section A for Logo & Guidelines, Section B for Website UI, and Section C for Print Collateral.",
+    designPrompt: "Create a unified 360-degree brand identity system for [BRAND_NAME] in [INDUSTRY]. Part A (Identity & Brand Book): primary architectural wordmark, geometric monogram crest, 60-30-10 color palette (Warm Stone, Deep Walnut #231710, Sage #3D5A4C, Brushed Gold #F59E0B), Fraunces + Plus Jakarta Sans typography specimen, and usage rules. Part B (Flagship Website): responsive desktop and mobile editorial storefront with clean navigation, hero showcase, service/product catalog, and inquiry/checkout flow. Part C (Print Collateral): double-sided foil business card, executive A4 letterhead, wax-sealed envelope, and presentation folder\u2014all sharing identical visual tokens.",
+    optionGroups: [
+      {
+        id: "depth",
+        name: "Deliverable Depth",
+        type: "size",
+        required: true,
+        choices: [
+          { id: "core-360", label: "Website + Logo + Card + Letterhead", priceDeltaPaise: 0 },
+          { id: "brand-packaging", label: "Full Brand Book + Social & Packaging", priceDeltaPaise: 5e5 },
+          { id: "enterprise-deck", label: "Enterprise System + Investor Pitch Deck", priceDeltaPaise: 1e6 }
+        ]
+      },
+      {
+        id: "delivery",
+        name: "Delivery Mode",
+        type: "custom",
+        required: true,
+        choices: [
+          { id: "instant", label: "Instant Master Prompt Bundle", priceDeltaPaise: 0 },
+          {
+            id: "tailored",
+            label: "Instant + Dedicated Studio Tailoring",
+            priceDeltaPaise: 4e5,
+            turnaroundDaysDelta: 2
+          }
+        ]
+      }
+    ],
+    quantityTiers: [
+      { quantity: 1, label: "Single Enterprise Brand", multiplier: 1 },
+      { quantity: 3, label: "3 Brand Directions", multiplier: 1.35, discountLabel: "Save 55%" },
+      { quantity: 5, label: "Agency Retainer Pack", multiplier: 1.6, discountLabel: "Save 68%" }
     ]
   }
 ];
@@ -531,6 +945,11 @@ function defaultState() {
     admins: []
   };
 }
+function isLegacySingleSampleCatalog(products) {
+  if (!Array.isArray(products) || products.length !== 1) return false;
+  const only = products[0];
+  return only.id === "prod-ecommerce-website-design" && only.basePricePaise === 49900 && Boolean(only.isSampleData);
+}
 function readLocalState() {
   if (isVercelRuntime) return defaultState();
   ensureDirs();
@@ -541,10 +960,15 @@ function readLocalState() {
   }
   try {
     const parsed = JSON.parse(fs2.readFileSync(DATA_FILE, "utf8"));
-    return {
+    const merged = {
       ...defaultState(),
       ...parsed
     };
+    if (isLegacySingleSampleCatalog(merged.products)) {
+      merged.products = SAMPLE_PRODUCTS;
+      fs2.writeFileSync(DATA_FILE, JSON.stringify(merged, null, 2));
+    }
+    return merged;
   } catch {
     return defaultState();
   }
@@ -553,10 +977,6 @@ function writeLocalState(state) {
   if (isVercelRuntime) throw new Error("Persistent storage is unavailable.");
   ensureDirs();
   fs2.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2));
-}
-function getFirestoreIfReady() {
-  const { db, hasServiceAccount: hasServiceAccount2 } = initFirebaseAdmin();
-  return hasServiceAccount2 && db ? db : null;
 }
 function stripUndefined(value) {
   if (Array.isArray(value)) {
@@ -574,21 +994,22 @@ function stripUndefined(value) {
   return value;
 }
 async function getCatalogData() {
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
-      const [catSnap, prodSnap, settingsSnap] = await Promise.all([
-        db.collection("categories").orderBy("sortOrder", "asc").get(),
-        db.collection("products").get(),
-        db.collection("settings").doc("storefront").get()
+      const [storedCategories, storedProducts, storedSettings] = await Promise.all([
+        getAllDocs("categories", { orderBy: "sort_order", ascending: true }),
+        getAllDocs("products"),
+        getDoc("settings", "storefront")
       ]);
-      const categories = catSnap.empty ? SAMPLE_CATEGORIES : catSnap.docs.map((d) => d.data());
-      const products = prodSnap.empty ? SAMPLE_PRODUCTS : prodSnap.docs.map((d) => d.data());
-      const settings = settingsSnap.exists ? settingsSnap.data() : DEFAULT_STORE_SETTINGS;
+      const categories = storedCategories.length === 0 ? SAMPLE_CATEGORIES : storedCategories;
+      const rawProducts = storedProducts.length === 0 ? SAMPLE_PRODUCTS : storedProducts;
+      const products = isLegacySingleSampleCatalog(rawProducts) ? SAMPLE_PRODUCTS : rawProducts;
+      const settings = storedSettings ?? DEFAULT_STORE_SETTINGS;
       return { categories, products, settings };
     } catch (err) {
       if (isVercelRuntime) throw err;
-      console.warn("Firestore catalog fallback:", err instanceof Error ? err.message : err);
+      console.warn("Supabase catalog fallback:", err instanceof Error ? err.message : err);
     }
   }
   const state = readLocalState();
@@ -599,62 +1020,72 @@ async function getCatalogData() {
   };
 }
 async function saveProduct(product) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("products").doc(product.id).set(stripUndefined(product));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc("products", product.id, stripUndefined(product));
   }
-  const state = readLocalState();
-  const idx = state.products.findIndex((p) => p.id === product.id);
-  if (idx >= 0) {
-    state.products[idx] = product;
-  } else {
-    state.products.push(product);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.products.findIndex((p) => p.id === product.id);
+    if (idx >= 0) {
+      state.products[idx] = product;
+    } else {
+      state.products.push(product);
+    }
+    writeLocalState(state);
   }
-  writeLocalState(state);
   return product;
 }
 async function deleteProduct(productId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("products").doc(productId).delete();
+  const client = getDataStoreIfReady();
+  if (client) {
+    await deleteDoc("products", productId);
   }
-  const state = readLocalState();
-  state.products = state.products.filter((p) => p.id !== productId);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.products = state.products.filter((p) => p.id !== productId);
+    writeLocalState(state);
+  }
 }
 async function saveCategory(category) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("categories").doc(category.id).set(stripUndefined(category));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc("categories", category.id, stripUndefined(category));
   }
-  const state = readLocalState();
-  const idx = state.categories.findIndex((c) => c.id === category.id);
-  if (idx >= 0) {
-    state.categories[idx] = category;
-  } else {
-    state.categories.push(category);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.categories.findIndex((c) => c.id === category.id);
+    if (idx >= 0) {
+      state.categories[idx] = category;
+    } else {
+      state.categories.push(category);
+    }
+    state.categories.sort((a, b) => a.sortOrder - b.sortOrder);
+    writeLocalState(state);
   }
-  state.categories.sort((a, b) => a.sortOrder - b.sortOrder);
-  writeLocalState(state);
   return category;
 }
 async function deleteCategory(categoryId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("categories").doc(categoryId).delete();
+  const client = getDataStoreIfReady();
+  if (client) {
+    await deleteDoc("categories", categoryId);
   }
-  const state = readLocalState();
-  state.categories = state.categories.filter((c) => c.id !== categoryId);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.categories = state.categories.filter((c) => c.id !== categoryId);
+    writeLocalState(state);
+  }
 }
 async function saveStoreSettings(settings) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("settings").doc("storefront").set(stripUndefined(settings));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc("settings", "storefront", stripUndefined(settings));
   }
-  const state = readLocalState();
-  state.settings = settings;
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.settings = settings;
+    writeLocalState(state);
+  }
   return settings;
 }
 async function saveArtworkRecord(record, buffer) {
@@ -666,8 +1097,8 @@ async function saveArtworkRecord(record, buffer) {
   const safeName = record.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
   const localPath = path2.join(userDir, `${record.id}_${safeName}`);
   fs2.writeFileSync(localPath, buffer);
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
       const { app: app2, config } = initFirebaseAdmin();
       if (app2 && config.storageBucket) {
@@ -675,41 +1106,50 @@ async function saveArtworkRecord(record, buffer) {
         const file = bucket.file(record.storagePath);
         await file.save(buffer, { contentType: record.contentType, resumable: false });
       }
-      await db.collection("artwork_uploads").doc(record.id).set(stripUndefined(record));
+      await setDoc("artwork_uploads", record.id, stripUndefined(record));
     } catch (err) {
-      console.warn("Firebase Storage/Firestore artwork notice:", err instanceof Error ? err.message : err);
+      console.warn("Firebase Storage/Supabase artwork notice:", err instanceof Error ? err.message : err);
     }
   }
-  const state = readLocalState();
-  state.artworks.push(record);
-  writeLocalState(state);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    state.artworks.push(record);
+    writeLocalState(state);
+  }
   return record;
 }
 async function getArtworkRecord(artworkId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("artwork_uploads").doc(artworkId).get();
-    if (snap.exists) {
-      return snap.data();
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc("artwork_uploads", artworkId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
   return state.artworks.find((a) => a.id === artworkId) || null;
 }
 async function updateArtworkStatus(artworkId, status, reviewNote) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("artwork_uploads").doc(artworkId).update({ status, reviewNote: reviewNote || "" });
+  let updatedRecord = null;
+  const client = getDataStoreIfReady();
+  if (client) {
+    const existing = await getDoc("artwork_uploads", artworkId);
+    if (existing) {
+      updatedRecord = { ...existing, status, reviewNote: reviewNote || "" };
+      await setDoc("artwork_uploads", artworkId, stripUndefined(updatedRecord));
+    }
   }
-  const state = readLocalState();
-  const item = state.artworks.find((a) => a.id === artworkId);
-  if (item) {
-    item.status = status;
-    item.reviewNote = reviewNote;
-    writeLocalState(state);
-    return item;
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const item = state.artworks.find((a) => a.id === artworkId);
+    if (item) {
+      item.status = status;
+      item.reviewNote = reviewNote;
+      writeLocalState(state);
+      return item;
+    }
   }
-  return null;
+  return updatedRecord;
 }
 async function readArtworkBuffer(record) {
   const userDir = path2.join(PRIVATE_ARTWORK_DIR, record.userId);
@@ -718,8 +1158,8 @@ async function readArtworkBuffer(record) {
   if (fs2.existsSync(localPath)) {
     return fs2.readFileSync(localPath);
   }
-  const db = getFirestoreIfReady();
-  if (db) {
+  const client = getDataStoreIfReady();
+  if (client) {
     try {
       const { app: app2, config } = initFirebaseAdmin();
       if (app2 && config.storageBucket) {
@@ -733,9 +1173,9 @@ async function readArtworkBuffer(record) {
   return null;
 }
 async function saveOrder(order) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("orders").doc(order.id).set(stripUndefined(order));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc("orders", order.id, stripUndefined(order));
     if (isVercelRuntime) return order;
   }
   const state = readLocalState();
@@ -749,17 +1189,15 @@ async function saveOrder(order) {
   return order;
 }
 async function updateOrder(orderId, update) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const ref = db.collection("orders").doc(orderId);
-    return db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists) throw new Error("Order not found.");
-      const current2 = snapshot.data();
-      const result2 = update(current2);
-      if (result2.order !== current2) transaction.set(ref, stripUndefined(result2.order));
-      return result2;
-    });
+  const client = getDataStoreIfReady();
+  if (client) {
+    const current2 = await getDoc("orders", orderId);
+    if (!current2) throw new Error("Order not found.");
+    const result2 = update(current2);
+    if (result2.order !== current2) {
+      await setDoc("orders", orderId, stripUndefined(result2.order));
+    }
+    return result2;
   }
   if (isVercelRuntime) throw new Error("Order storage is unavailable.");
   const state = readLocalState();
@@ -774,57 +1212,50 @@ async function updateOrder(orderId, update) {
   return result;
 }
 async function getOrderById(orderId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("orders").doc(orderId).get();
-    if (snap.exists) {
-      return snap.data();
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc("orders", orderId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
   return state.orders.find((o) => o.id === orderId) || null;
 }
 async function getOrderByRazorpayOrderId(razorpayOrderId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("orders").where("razorpayOrderId", "==", razorpayOrderId).limit(1).get();
-    if (!snap.empty) {
-      return snap.docs[0].data();
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDocByColumn("orders", "razorpay_order_id", razorpayOrderId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
   return state.orders.find((o) => o.razorpayOrderId === razorpayOrderId) || null;
 }
 async function listOrdersForUser(userId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("orders").where("userId", "==", userId).orderBy("createdAt", "desc").get();
-    return snap.docs.map((d) => d.data());
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getDocsByColumn("orders", "user_id", userId, {
+      orderBy: "created_at_text",
+      ascending: false
+    });
   }
   const state = readLocalState();
   return state.orders.filter((o) => o.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 async function listAllOrders() {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("orders").orderBy("createdAt", "desc").get();
-    return snap.docs.map((d) => d.data());
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getAllDocs("orders", { orderBy: "created_at_text", ascending: false });
   }
   const state = readLocalState();
   return [...state.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 async function recordPaymentEventIfNew(event) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const ref = db.collection("payment_events").doc(event.id);
-    return await db.runTransaction(async (tx) => {
-      const docSnap = await tx.get(ref);
-      if (docSnap.exists) {
-        return false;
-      }
-      tx.set(ref, event);
-      return true;
-    });
+  const client = getDataStoreIfReady();
+  if (client) {
+    return insertDocIfAbsent("payment_events", event.id, stripUndefined(event));
   }
   const state = readLocalState();
   if (state.paymentEvents.some((e) => e.id === event.id)) {
@@ -835,55 +1266,58 @@ async function recordPaymentEventIfNew(event) {
   return true;
 }
 async function saveQuote(quote) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("quotes").doc(quote.id).set(stripUndefined(quote));
+  const client = getDataStoreIfReady();
+  if (client) {
+    await setDoc("quotes", quote.id, stripUndefined(quote));
   }
-  const state = readLocalState();
-  const idx = state.quotes.findIndex((q) => q.id === quote.id);
-  if (idx >= 0) {
-    state.quotes[idx] = quote;
-  } else {
-    state.quotes.unshift(quote);
+  if (!isVercelRuntime) {
+    const state = readLocalState();
+    const idx = state.quotes.findIndex((q) => q.id === quote.id);
+    if (idx >= 0) {
+      state.quotes[idx] = quote;
+    } else {
+      state.quotes.unshift(quote);
+    }
+    writeLocalState(state);
   }
-  writeLocalState(state);
   return quote;
 }
 async function getQuoteById(quoteId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("quotes").doc(quoteId).get();
-    if (snap.exists) {
-      return snap.data();
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc("quotes", quoteId);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
   return state.quotes.find((q) => q.id === quoteId) || null;
 }
 async function listQuotesForUser(userId) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("quotes").where("userId", "==", userId).orderBy("createdAt", "desc").get();
-    return snap.docs.map((d) => d.data());
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getDocsByColumn("quotes", "user_id", userId, {
+      orderBy: "created_at_text",
+      ascending: false
+    });
   }
   const state = readLocalState();
   return state.quotes.filter((q) => q.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 async function listAllQuotes() {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("quotes").orderBy("createdAt", "desc").get();
-    return snap.docs.map((d) => d.data());
+  const client = getDataStoreIfReady();
+  if (client) {
+    return getAllDocs("quotes", { orderBy: "created_at_text", ascending: false });
   }
   const state = readLocalState();
   return [...state.quotes].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 async function getUserProfile(uid, email) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    const snap = await db.collection("users").doc(uid).get();
-    if (snap.exists) {
-      return snap.data();
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc("users", uid);
+    if (stored) {
+      return stored;
     }
   }
   const state = readLocalState();
@@ -900,23 +1334,21 @@ async function getUserProfile(uid, email) {
     updatedAt: now
   };
   if (isVercelRuntime) {
-    if (!db) return created;
-    const ref = db.collection("users").doc(uid);
-    return db.runTransaction(async (transaction) => {
-      const existing = await transaction.get(ref);
-      if (existing.exists) return existing.data();
-      transaction.set(ref, created);
-      return created;
-    });
+    if (!client) return created;
+    await insertDocIfAbsent("users", uid, stripUndefined(created));
+    const stored = await getDoc("users", uid);
+    return stored ?? created;
   }
   state.profiles[uid] = created;
   writeLocalState(state);
   return created;
 }
 async function saveUserProfile(profile) {
-  const db = getFirestoreIfReady();
-  if (db) {
-    await db.collection("users").doc(profile.uid).set(stripUndefined(profile), { merge: true });
+  const client = getDataStoreIfReady();
+  if (client) {
+    const stored = await getDoc("users", profile.uid);
+    const merged = stored ? { ...stored, ...profile } : profile;
+    await setDoc("users", profile.uid, stripUndefined(merged));
     if (isVercelRuntime) return profile;
   }
   const state = readLocalState();
@@ -1081,16 +1513,16 @@ function createApiApp() {
   });
   app2.get("/api/config/status", async (_req, res) => {
     const rzp = getRazorpayClient();
-    const { hasServiceAccount: hasServiceAccount2, dataProjectId: dataProjectId2, config } = initFirebaseAdmin();
+    const { hasServiceAccount, dataProjectId, config } = initFirebaseAdmin();
     const appUrl = process.env.APP_URL || `http://localhost:${port}`;
     res.json({
-      razorpayConfigured: Boolean(rzp) && (!isVercelRuntime || Boolean(getFirestoreIfReady())),
+      razorpayConfigured: Boolean(rzp) && (!isVercelRuntime || Boolean(getDataStoreIfReady())),
       razorpayKeyId: rzp?.keyId || null,
       razorpayMode: rzp?.keyId.startsWith("rzp_live_") ? "live" : "test",
       webhookSecretConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim()),
-      firebaseAdminConfigured: hasServiceAccount2,
+      firebaseAdminConfigured: hasServiceAccount,
       firebaseAuthProjectId: config.projectId,
-      firebaseDataProjectId: dataProjectId2,
+      firebaseDataProjectId: dataProjectId,
       maxArtworkSizeMb: Number(process.env.MAX_ARTWORK_SIZE_MB || 25),
       webhookUrlHint: `${appUrl.replace(/\/$/, "")}/api/webhooks/razorpay`
     });
@@ -1198,7 +1630,7 @@ function createApiApp() {
   app2.post("/api/orders/checkout", requireAuth, async (req, res) => {
     try {
       const user = req.user;
-      if (isVercelRuntime && !getFirestoreIfReady()) {
+      if (isVercelRuntime && !getDataStoreIfReady()) {
         res.status(503).json({ error: "Checkout is temporarily unavailable because order storage is offline." });
         return;
       }
@@ -1218,7 +1650,10 @@ function createApiApp() {
       const { products, settings } = await getCatalogData();
       const deliveryMethod = body.deliveryMethod === "pickup" && settings.pickupEnabled ? "pickup" : body.deliveryMethod === "shipping" && settings.shippingEnabled ? "shipping" : "digital";
       const customerName = body.customerName?.trim();
-      const customerPhone = body.customerPhone?.trim();
+      const rawPhone = body.customerPhone?.trim() || "";
+      const phoneDigits = rawPhone.replace(/\D/g, "");
+      const customerPhone = phoneDigits.length === 10 ? `+91${phoneDigits}` : rawPhone.startsWith("+") ? rawPhone.replace(/\s+/g, "") : phoneDigits ? `+${phoneDigits}` : rawPhone;
+      const customerEmail = (body.customerEmail || user.email || "").trim().toLowerCase();
       if (!customerName || !customerPhone) {
         res.status(400).json({ error: "Customer name and phone number are required." });
         return;
@@ -1310,7 +1745,7 @@ function createApiApp() {
         id: orderId,
         orderNumber,
         userId: user.uid,
-        customerEmail: user.email,
+        customerEmail: customerEmail || user.email || "",
         customerName,
         customerPhone,
         deliveryMethod,

@@ -1,15 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  applicationDefault,
-  cert,
-  getApp,
-  initializeApp,
-  type App,
-  type ServiceAccount,
-} from 'firebase-admin/app';
+import { getApp, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { getSupabase } from './supabase';
 
 interface AppletFirebaseConfig {
   projectId: string;
@@ -22,17 +15,7 @@ const appletConfig: AppletFirebaseConfig = fs.existsSync(configPath)
   ? (JSON.parse(fs.readFileSync(configPath, 'utf8')) as AppletFirebaseConfig)
   : { projectId: process.env.FIREBASE_PROJECT_ID || 'famous-campaign-mcbh2' };
 
-// Data database for the DATA app below. The (default) database in the
-// sri-parameshmari-printers project was lost when that project was deleted
-// and restored (its record is orphaned on Google's side), so the data app
-// uses the named database set in FIREBASE_DATA_DATABASE_ID. Falls back to
-// (default) when the variable is unset.
-const dataDatabaseId = process.env.FIREBASE_DATA_DATABASE_ID?.trim() || '(default)';
-
 let adminApp: App | null = null;
-let adminFirestore: Firestore | null = null;
-let hasServiceAccount = false;
-let dataProjectId: string | null = null;
 
 function getNamedApp(name: string): App | null {
   try {
@@ -43,73 +26,41 @@ function getNamedApp(name: string): App | null {
 }
 
 export function initFirebaseAdmin() {
-  if (adminApp) {
-    return {
-      app: adminApp,
-      db: adminFirestore,
-      hasServiceAccount,
-      config: appletConfig,
-      dataProjectId,
-    };
-  }
-
-  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  const credFile = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-
-  try {
-    // Auth app: verifies logins against the ORIGINAL project
-    // (famous-campaign-mcbh2, from firebase-applet-config.json). It needs no
-    // service account — verifyIdToken uses Google's public keys.
-    adminApp =
-      getNamedApp('auth') ??
-      initializeApp(
-        {
-          projectId: appletConfig.projectId,
-          storageBucket: process.env.FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket,
-        },
-        'auth'
-      );
-
-    // Data app: saves orders/catalog/quotes in the NEW project
-    // (sri-parameshmari-printers, Firestore database from
-    // FIREBASE_DATA_DATABASE_ID, asia-south1).
-    // Its service account comes from FIREBASE_SERVICE_ACCOUNT_JSON, whose
-    // project_id is the new project's ID. Simply swapping the credential in
-    // Vercel would NOT split auth and data — the old code used one app for
-    // both, with the old project's ID. This keeps the two apps separate.
-    const dataApp = getNamedApp('data');
-    if (dataApp) {
-      adminFirestore = getFirestore(dataApp, dataDatabaseId);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-      dataProjectId = (dataApp.options as { projectId?: string }).projectId ?? null;
-    } else if (rawJson) {
-      const parsed = JSON.parse(rawJson) as ServiceAccount & { project_id?: string };
-      dataProjectId = parsed.project_id || process.env.FIREBASE_DATA_PROJECT_ID || 'sri-parameshmari-printers';
-      const app = initializeApp(
-        { credential: cert(parsed), projectId: dataProjectId },
-        'data'
-      );
-      adminFirestore = getFirestore(app, dataDatabaseId);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-    } else if (credFile && fs.existsSync(credFile)) {
-      const app = initializeApp({ credential: applicationDefault() }, 'data');
-      adminFirestore = getFirestore(app, dataDatabaseId);
-      adminFirestore.settings({ ignoreUndefinedProperties: true });
-      hasServiceAccount = true;
-      dataProjectId = (app.options as { projectId?: string }).projectId ?? null;
+  if (!adminApp) {
+    try {
+      // Auth app: verifies logins against the ORIGINAL project
+      // (famous-campaign-mcbh2, from firebase-applet-config.json) and serves
+      // Firebase Storage for artwork binaries. It needs no service account —
+      // verifyIdToken uses Google's public keys.
+      //
+      // There is deliberately NO Firestore data app anymore: the data
+      // project's Firestore database is permanently unavailable, and all
+      // server data now lives in Supabase (see server/supabase.ts).
+      adminApp =
+        getNamedApp('auth') ??
+        initializeApp(
+          {
+            projectId: appletConfig.projectId,
+            storageBucket: process.env.FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket,
+          },
+          'auth'
+        );
+    } catch (err) {
+      console.warn('Firebase Admin initialization notice:', err instanceof Error ? err.message : err);
     }
-  } catch (err) {
-    console.warn('Firebase Admin initialization notice:', err instanceof Error ? err.message : err);
   }
 
   return {
     app: adminApp,
-    db: adminFirestore,
-    hasServiceAccount,
     config: appletConfig,
-    dataProjectId,
+    // Historically "a Firestore service account is configured". It now means
+    // "the server data store is configured" (Supabase URL + service-role
+    // key) — server.ts reports this as `firebaseAdminConfigured` in the
+    // /api/config/status payload, whose shape is unchanged.
+    hasServiceAccount: Boolean(getSupabase()),
+    // No Firestore data project exists anymore; kept in the return shape so
+    // the status payload keeps its `firebaseDataProjectId` key (now null).
+    dataProjectId: null as string | null,
   };
 }
 
@@ -129,7 +80,7 @@ export async function verifyBearerToken(authHeader?: string): Promise<VerifiedRe
     return null;
   }
 
-  const { app, db, hasServiceAccount: adminReady } = initFirebaseAdmin();
+  const { app } = initFirebaseAdmin();
   if (!app) {
     return null;
   }
@@ -148,14 +99,22 @@ export async function verifyBearerToken(authHeader?: string): Promise<VerifiedRe
   ) {
     isAdmin = true;
   }
-  if (!isAdmin && adminReady && db) {
-    try {
-      const adminDoc = await db.collection('admins').doc(decoded.uid).get();
-      if (adminDoc.exists) {
-        isAdmin = true;
+  if (!isAdmin) {
+    // Admins-collection lookup, now in Supabase (table `admins`, id = uid).
+    const supabase = getSupabase();
+    if (supabase) {
+      try {
+        const { data, error } = await supabase
+          .from('admins')
+          .select('id')
+          .eq('id', decoded.uid)
+          .maybeSingle();
+        if (!error && data) {
+          isAdmin = true;
+        }
+      } catch {
+        // Ignore lookup error and rely on custom claim
       }
-    } catch {
-      // Ignore lookup error and rely on custom claim
     }
   }
 

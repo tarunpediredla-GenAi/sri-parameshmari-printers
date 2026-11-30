@@ -6,15 +6,15 @@ import {
   SAMPLE_CATEGORIES,
   SAMPLE_PRODUCTS,
 } from '../src/lib/catalogDefaults';
-import { initFirebaseAdmin } from '../server/firebaseAdmin';
+import { getSupabase } from '../server/supabase';
 import { saveCategory, saveProduct, saveStoreSettings } from '../server/store';
 
 async function main() {
-  const { hasServiceAccount } = initFirebaseAdmin();
+  const supabaseReady = Boolean(getSupabase());
   console.log(
-    hasServiceAccount
-      ? 'Seeding digital design catalog into Cloud Firestore and local store...'
-      : 'Firebase Admin service account not set; seeding digital design catalog into local runtime store...'
+    supabaseReady
+      ? 'Seeding digital design catalog into Supabase and local store...'
+      : 'Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY); seeding digital design catalog into local runtime store...'
   );
 
   // Cleanly reset local catalog categories/products so outdated prices/items are replaced
